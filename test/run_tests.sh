@@ -4,19 +4,13 @@
 #
 #   test/run_tests.sh              unit tests + launch checks (seconds; needs
 #                                  nextflow, julia)
-#   test/run_tests.sh --e2e        also the full pipeline on the fixture, compared
-#                                  exactly against UniMap's own monolithic path
-#                                  (needs bowtie2, samtools; ~3 min)
+#   test/run_tests.sh --e2e        also the full pipeline on the fixture (both
+#                                  default MAPQ>=2 pre-filtered and --prefilter
+#                                  false all-cutoff modes), compared exactly
+#                                  against UniMap's monolithic BAM path
+#                                  (needs bowtie2, samtools)
 #   test/run_tests.sh --docker     also -profile test,docker (needs the
-#                                  container images; slow under emulation)
-#
-# UniMap comes from $UNIMAP_PROJECT, default ../UniMap.jl beside this repo.
-#
-# The e2e comparison is the test that matters most: it runs the same loci and
-# grid through `unimap simulate -> align-script -> align.sh -> score` (one
-# bowtie2 run per read length, as UniMap intends) and requires every Zarr array
-# and Parquet table to be identical to the pipeline's sharded, concatenated
-# result. That is the claim the whole design rests on.
+#                                  container image; slow under emulation)
 
 set -uo pipefail
 
@@ -46,7 +40,6 @@ bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); FAILURES+
 assert_eq() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1 -- expected '$2', got '$3'"; fi; }
 assert_contains() { if [[ "$3" == *"$2"* ]]; then ok "$1"; else bad "$1 -- '$2' not in output"; fi; }
 
-# Output of test/check_scores.jl ("  ok   ..." / "  FAIL ..."), counted as tests.
 tally() {
     local out="$1" n_ok n_fail
     printf '%s\n' "${out}"
@@ -65,7 +58,6 @@ if [[ -z "${UNIMAP}" || ! -f "${UNIMAP}/Project.toml" ]]; then
     echo "error: set UNIMAP_PROJECT to a UniMap.jl checkout" >&2
     exit 2
 fi
-# Nextflow 25.04 runs on Java 17-24; a Mac may default to something newer.
 if [[ -z "${JAVA_HOME:-}" && -x /usr/libexec/java_home ]]; then
     for v in 24 21 17; do
         if j="$(/usr/libexec/java_home -v "${v}" 2>/dev/null)"; then export JAVA_HOME="${j}"; break; fi
@@ -78,10 +70,6 @@ echo
 # ---------------------------------------------------------------------------
 echo "plan_batches.sh -- packing regions into balanced batches"
 
-# Five regions, two read lengths. Pairs per region per L: r1 100, r2 60, r3 50,
-# r4 30, r5 10 (r5 loses 2 pairs at L=50 to Ns). Totals across L: 200, 120,
-# 100, 60, 18. Longest-first into 2 batches:
-#   r1 -> b1 (200)   r2 -> b2 (120)   r3 -> b2 (220)   r4 -> b1 (260)   r5 -> b2 (238)
 mkdir -p "${WORK}/plan"
 cd "${WORK}/plan"
 printf 'locus_id\tchrom\tstart0\n' > regions.tsv
@@ -90,7 +78,6 @@ for r in r1 r2 r3 r4 r5; do printf '%s\tchr1\t0\n' "${r}" >> regions.tsv; done
     printf 'region_id\tL\tF\tstep\tfirst_start0\tlast_start0\tn_starts\tn_skipped_N\tn_pairs\n'
     for spec in r1:100 r2:60 r3:50 r4:30 r5:10; do
         r=${spec%%:*}; n=${spec##*:}
-        # two F rows per (region, L), splitting the pairs
         for L in 30 50; do
             m=${n}; [[ "${r}" == r5 && ${L} == 50 ]] && m=$((n - 2))
             printf '%s\t%s\t80\t5\t0\t0\t0\t0\t%s\n'  "${r}" "${L}" $((m / 2))
@@ -118,7 +105,6 @@ done
 "${BIN}/plan_batches.sh" regions.tsv tiling.tsv 40 0 plan40.tsv batches40.tsv 2> /dev/null
 assert_eq "n_batches capped at the region count" "5" "$(tail -n +2 plan40.tsv | cut -f2 | sort -u | wc -l | tr -d ' ')"
 
-# By pair budget: the busiest L has 250 pairs.
 n_planned() { tail -n +2 "$1" | cut -f2 | sort -u | wc -l | tr -d ' '; }
 "${BIN}/plan_batches.sh" regions.tsv tiling.tsv 0 100 pa.tsv ba.tsv 2> /dev/null
 assert_eq "pairs_per_batch 100: ceil(250 / 100) = 3 batches" "3" "$(n_planned pa.tsv)"
@@ -137,15 +123,10 @@ cd "${ROOT}"
 echo
 echo "select_genes.sh -- protein-coding genes from any GFF3"
 
-# The fixture's GFF is NCBI-style (gene_biotype=, ID=gene-...). Rewrite it in the
-# other conventions; each must give the same 7 protein-coding genes and leave
-# out the lncRNA and the pseudogene.
 G="${WORK}/genes"
 mkdir -p "${G}"
 cd "${G}"
 fixture_gff="${ROOT}/test/data/annotation.gff3"
-# A .fai (names and lengths are all select_genes.sh and unimap loci need of it
-# here, but make it a real one).
 cp "${ROOT}/test/data/genome.fa" genome.fa
 awk 'function out() { if (name != "") printf "%s\t%d\t%d\t%d\t%d\n", name, len, off, lb, lb + 1 }
      /^>/ { out(); name = substr($1, 2); len = 0; lb = 0; pos += length($0) + 1; off = pos; next }
@@ -153,13 +134,9 @@ awk 'function out() { if (name != "") printf "%s\t%d\t%d\t%d\t%d\n", name, len, 
      END { out() }' genome.fa > genome.fa.fai
 
 cp "${fixture_gff}" ncbi.gff3
-# An embedded FASTA section ends the features: a gene after it is not one.
 printf '##FASTA\nchr1\tX\tgene\t1\t10\t.\t+\t.\tID=gene-bogus;gene_biotype=protein_coding\n' >> ncbi.gff3
 sed -e 's/ID=gene-/ID=gene:/; s/Parent=gene-/Parent=gene:/; s/gene_biotype=/biotype=/' "${fixture_gff}" > ensembl.gff3
 sed -e 's/gene_biotype=/gene_type=/' "${fixture_gff}" | gzip -c > gencode.gff3.gz
-# No biotype attribute at all: protein-coding genes are the ones with a CDS.
-# The pseudogene gets a CDS under a "pseudogene"-typed gene, the lncRNA a
-# pseudo=true CDS; neither may count. CRLF line endings, as some tools write.
 awk -F'\t' -v OFS='\t' '
     $3 == "gene" && $9 ~ /gene_biotype=protein_coding/ { pc[substr($9, 4, index($9, ";") - 4)] = 1 }
     $3 == "mRNA" { split($9, a, ";"); id = substr(a[1], 4); par = substr(a[2], 8); if (par in pc) cds[id] = 1 }
@@ -206,7 +183,6 @@ assert_eq "without a biotype attribute, only protein_coding can be selected" "1"
 out=$("${BIN}/select_genes.sh" ncbi.gff3 genome.fa.fai protein_coding gene_kind x.txt x.tsv xs.tsv 2>&1); rc=$?
 assert_eq "a named --biotype_attribute that no gene has is an error" "1" "${rc}"
 
-# The selected IDs must resolve in `unimap loci` -- the run stops otherwise.
 for name in ensembl nobiotype; do
     gff=$(ls "${name}".gff3*)
     julia --startup-file=no --project="${UNIMAP}" -m UniMap loci -f genome.fa -a "${gff}" \
@@ -239,7 +215,7 @@ awk '!done && /incomplete_pairs = 0/ { sub(/= 0/, "= 3"); done = 1 } 1' \
     "${WORK}/score_ok.toml" > "${WORK}/score_incomplete.toml"
 
 "${BIN}/check_score.jl" "${WORK}/simulate.toml" "${WORK}/score_ok.toml" 2> /dev/null
-assert_eq "complete BAMs pass" "0" "$?"
+assert_eq "complete shards pass" "0" "$?"
 out=$("${BIN}/check_score.jl" "${WORK}/simulate.toml" "${WORK}/score_short.toml" 2>&1); rc=$?
 assert_eq "a missing shard's pairs fail the run" "1" "${rc}"
 assert_contains "and say how many were lost" "simulated 990 pairs, scored 900" "${out}"
@@ -250,7 +226,7 @@ assert_eq "pairs with a missing mate fail the run" "1" "$?"
 echo
 echo "launch-time validation"
 
-nf_launch() {   # runs from WORK so no .nextflow/ or results land in the repo
+nf_launch() {
     (cd "${WORK}" && nextflow run "${ROOT}" -profile test,local --unimap_project "${UNIMAP}" \
         -ansi-log false "$@" 2>&1)
 }
@@ -259,7 +235,8 @@ out=$(nf_launch --bowtie2_args '--very-sensitive --no-unal' -stub-run)
 assert_contains "--no-unal in --bowtie2_args is refused" "must not set --no-unal" "${out}"
 out=$(nf_launch --bowtie2_args '-X 300' -stub-run)
 assert_contains "-X in --bowtie2_args is refused (it is max F)" "must not set -X" "${out}"
-# Without the test profile there is no grid: it must be given.
+out=$(nf_launch --cutoffs '0,2,10' -stub-run)
+assert_contains "cutoff < 2 with default --prefilter true is refused" "requires --prefilter false" "${out}"
 out=$(cd "${WORK}" && nextflow run "${ROOT}" -profile local --unimap_project "${UNIMAP}" -ansi-log false -stub-run \
           --fasta "${ROOT}/test/data/genome.fa" --gff "${ROOT}/test/data/annotation.gff3" 2>&1)
 assert_contains "the grid is required" "missing required parameter(s): --read_lengths, --fragment_lengths" "${out}"
@@ -271,52 +248,53 @@ out=$(nf_launch --bowtie2_index /nonexistent/idx -stub-run)
 assert_contains "incomplete --bowtie2_index is refused" "no complete bowtie2 index" "${out}"
 out=$(cd "${WORK}" && nextflow run "${ROOT}" -profile test -ansi-log false -stub-run 2>&1)
 assert_contains "no container and no --unimap_project is refused" "--unimap_project" "${out}"
-# A cloud batch executor runs every task in its container even with no engine
-# enabled -- how Seqera's AWS Batch environments are configured.
 printf 'process.executor = "awsbatch"\n' > "${WORK}/awsbatch.config"
 out=$(cd "${WORK}" && nextflow run "${ROOT}" -profile test -c "${WORK}/awsbatch.config" -ansi-log false -preview 2>&1)
 if [[ "${out}" != *"--unimap_project"* ]]; then ok "awsbatch with no container engine is accepted"; else bad "awsbatch with no container engine is accepted"; printf '%s\n' "${out}" | tail -5; fi
-# Under Fusion the work dir is S3; the two tasks that write throwaway files
-# must run in local scratch, without losing the profile's resource blocks.
+
 out=$(nextflow config "${ROOT}" -profile seqera -flat 2>&1)
-assert_contains "seqera: SIMULATE_AND_BATCH and SCORE use local scratch" \
-    "process.'withName:SIMULATE_AND_BATCH|SCORE'.scratch = true" "${out}"
-assert_contains "seqera: and keep their resources" \
-    "process.'withName:SIMULATE_AND_BATCH'.cpus = 32" "${out}"
+assert_contains "seqera: SCORE uses local scratch" \
+    "process.'withName:SCORE'.scratch = true" "${out}"
+assert_contains "seqera: PLAN_BATCHES keeps its resources" \
+    "process.'withName:PLAN_BATCHES'.cpus = 4" "${out}"
 out=$(nf_launch -stub-run --outdir "${WORK}/stub")
-assert_contains "stub run wires every process" "> SCORE" "${out}"
+assert_contains "stub run wires PLAN_BATCHES" "> PLAN_BATCHES" "${out}"
+assert_contains "stub run wires SCORE" "> SCORE" "${out}"
 if [[ "${out}" == *"Done in"* ]]; then ok "stub run completes"; else bad "stub run completes"; printf '%s\n' "${out}" | tail -20; fi
 
 # ---------------------------------------------------------------------------
 if [[ ${E2E} -eq 1 ]]; then
     echo
-    echo "end to end -- sharded pipeline vs monolithic UniMap (test,local)"
+    echo "end to end -- 3-stage pre-filtered streaming pipeline vs monolithic UniMap (MAPQ>=2)"
 
     for tool in bowtie2 bowtie2-build samtools; do
         command -v "${tool}" > /dev/null || { echo "error: ${tool} not on PATH" >&2; exit 2; }
     done
 
-    # One index for both paths, so any difference is the sharding.
     mkdir -p "${WORK}/index"
     bowtie2-build -q --seed 1 "${ROOT}/test/data/genome.fa" "${WORK}/index/genome" > /dev/null
 
-    # With the scratch settings the seqera profile uses, so the unstaging they
-    # rely on (only declared outputs leave the task) is checked end to end.
-    out=$(nf_launch --bowtie2_index "${WORK}/index/genome" --outdir "${WORK}/nf" -w "${WORK}/work" \
+    # 1. Default run (--prefilter true, --dedup_channels true, --cutoffs 2,10, --tar_zarr true)
+    #    with F=25,50,80,120,160,200 so F=25,50 exercise cross-L channel deduplication (L=30,50).
+    FGRID="25,50,80,120,160,200"
+    out=$(nf_launch --bowtie2_index "${WORK}/index/genome" --fragment_lengths "${FGRID}" \
+              --outdir "${WORK}/nf_pref" -w "${WORK}/work_pref" \
               -c "${ROOT}/conf/fusion_scratch.config")
     if [[ "${out}" == *"Done in"* ]]; then
-        ok "pipeline completes"
+        ok "pre-filtered pipeline completes"
     else
-        bad "pipeline completes"; printf '%s\n' "${out}" | tail -30
+        bad "pre-filtered pipeline completes"; printf '%s\n' "${out}" | tail -30
     fi
-    # Each of the two logs the dir it ran in; neither may be under the work dir.
-    task_dirs=$(grep -h '^task dir: ' "${WORK}"/work/*/*/.command.err 2>/dev/null | sed 's/^task dir: //')
-    assert_eq "SIMULATE_AND_BATCH and SCORE logged their task dir" "2" \
+
+    task_dirs=$(grep -h '^task dir: ' "${WORK}"/work_pref/*/*/.command.err 2>/dev/null | sed 's/^task dir: //')
+    assert_eq "SCORE logged its task dir" "1" \
         "$(printf '%s\n' "${task_dirs}" | grep -c . || true)"
     assert_eq "and ran in local scratch, not the work dir" "0" \
-        "$(printf '%s\n' "${task_dirs}" | grep -c "^${WORK}/work" || true)"
+        "$(printf '%s\n' "${task_dirs}" | grep -c "^${WORK}/work_pref" || true)"
+    assert_eq "zero intermediate FASTQ or BAM files in work dir" "0" \
+        "$(find "${WORK}/work_pref" \( -name '*.fq.gz' -o -name '*.bam' \) | wc -l | tr -d ' ')"
 
-    # The monolithic reference: same loci, same grid, UniMap's own scripts.
+    # Monolithic UniMap BAM reference on the exact same loci and grid.
     ref="${WORK}/ref"
     mkdir -p "${ref}"
     cp "${ROOT}/test/data/genome.fa" "${ref}/"
@@ -325,29 +303,47 @@ if [[ ${E2E} -eq 1 ]]; then
     (
         set -e
         cd "${ref}"
-        "${U[@]}" simulate -f genome.fa -l "${WORK}/nf/loci/loci.tsv" -o sim \
-            -L 30,50 -F 50,80,120,160,200 --step 5 --orientation plus
+        "${U[@]}" simulate -f genome.fa -l "${WORK}/nf_pref/loci/loci.tsv" -o sim \
+            -L 30,50 -F "${FGRID}" --step 5 --orientation plus
         "${U[@]}" align-script -s sim -x "${WORK}/index/genome" -t 2
         bash sim/align.sh
-        "${U[@]}" score -s sim --cutoffs 0,2,5,10,20,30
+        "${U[@]}" score -s sim -o sim/scores_2_10 --cutoffs 2,10
+        "${U[@]}" score -s sim -o sim/scores_0_2_10 --cutoffs 0,2,10
     ) > "${WORK}/ref.log" 2>&1
     if [[ $? -eq 0 ]]; then ok "monolithic UniMap reference completes"; else bad "monolithic UniMap reference completes"; tail -20 "${WORK}/ref.log"; fi
 
-    nf_scores="${WORK}/nf_scores"
-    mkdir -p "${nf_scores}"
-    tar -xf "${WORK}/nf/scores/mappability.zarr.tar" -C "${nf_scores}"
-    cp "${WORK}/nf/scores/"*.parquet "${nf_scores}/"
+    nf_pref_scores="${WORK}/nf_pref_scores"
+    mkdir -p "${nf_pref_scores}"
+    tar -xf "${WORK}/nf_pref/scores/mappability.zarr.tar" -C "${nf_pref_scores}"
+    cp "${WORK}/nf_pref/scores/"*.parquet "${nf_pref_scores}/"
 
-    tally "$(julia --startup-file=no --project="${UNIMAP}" "${HERE}/check_scores.jl" equal "${ref}/sim/scores" "${nf_scores}" 2>&1)"
+    tally "$(julia --startup-file=no --project="${UNIMAP}" "${HERE}/check_scores.jl" equal --min-site-mapq 2 "${ref}/sim/scores_2_10" "${nf_pref_scores}" 2>&1)"
     echo
-    echo "end to end -- the fixture's planted features"
-    tally "$(julia --startup-file=no --project="${UNIMAP}" "${HERE}/check_scores.jl" expect "${nf_scores}" 2>&1)"
+    echo "end to end -- the fixture's planted features (MAPQ>=2 pre-filtered)"
+    tally "$(julia --startup-file=no --project="${UNIMAP}" "${HERE}/check_scores.jl" expect "${nf_pref_scores}" 2>&1)"
+
+    # 2. Unfiltered streaming run (--prefilter false --cutoffs 0,2,10): must match monolithic bit-for-bit at ALL cutoffs including 0.
+    echo
+    echo "end to end -- unfiltered streaming + channel dedup vs monolithic UniMap (all cutoffs 0,2,10)"
+    out=$(nf_launch --bowtie2_index "${WORK}/index/genome" --fragment_lengths "${FGRID}" \
+              --prefilter false --cutoffs '0,2,10' \
+              --outdir "${WORK}/nf_all" -w "${WORK}/work_all")
+    if [[ "${out}" == *"Done in"* ]]; then
+        ok "unfiltered streaming pipeline completes"
+    else
+        bad "unfiltered streaming pipeline completes"; printf '%s\n' "${out}" | tail -30
+    fi
+    nf_all_scores="${WORK}/nf_all_scores"
+    mkdir -p "${nf_all_scores}"
+    tar -xf "${WORK}/nf_all/scores/mappability.zarr.tar" -C "${nf_all_scores}"
+    cp "${WORK}/nf_all/scores/"*.parquet "${nf_all_scores}/"
+
+    tally "$(julia --startup-file=no --project="${UNIMAP}" "${HERE}/check_scores.jl" equal "${ref}/sim/scores_0_2_10" "${nf_all_scores}" 2>&1)"
+    tally "$(julia --startup-file=no --project="${UNIMAP}" "${HERE}/check_scores.jl" expect "${nf_all_scores}" 2>&1)"
 
     if [[ ${DOCKER} -eq 1 ]]; then
         echo
         echo "end to end -- containers (test,docker; builds its own index)"
-        # The images are amd64. On Apple Silicon they run under emulation, where
-        # multithreaded Julia segfaults; one thread is slower but sound.
         JULIA_THREADS_ARG=""
         [[ "$(uname -m)" == arm64 ]] && JULIA_THREADS_ARG="--julia_threads 1"
         out=$(cd "${WORK}" && nextflow run "${ROOT}" -profile test,docker -ansi-log false \

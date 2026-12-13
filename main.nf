@@ -4,40 +4,35 @@
  * mappability
  *
  * Empirical paired-end mappability of a set of loci (by default every
- * protein-coding gene) with UniMap.jl: tile the loci with error-free read
- * pairs, align them genome-wide, and score how often the fragments covering
- * each base map back to where they came from.
+ * protein-coding gene) with UniMap.jl: plan balanced region batches, stream and
+ * pre-filter error-free read pairs directly through bowtie2 + live SAM scanning
+ * in memory, and score how often the fragments covering each base map back to
+ * where they came from.
  *
  *   GFF + FASTA
  *        |
- *    BUILD_LOCI            gene IDs -> loci.tsv (gene span + flanks)
+ *    BUILD_LOCI                  gene IDs -> loci.tsv (gene span + flanks)
  *        |
- *    SIMULATE_AND_BATCH    unimap simulate; per-region FASTQs packed into
- *        |                 n_batches balanced batches per read length
- *        |---- sim_meta/ ---------------------------+
- *        |                                          |
- *    ALIGN_BATCH x (n_batches x read lengths)       |
- *        |    bowtie2 -> unsorted shard BAM         |
- *        |                                          |
- *    SCORE  <---------------------------------------+
- *             unimap score over the shards (in parallel) -> tar mappability.zarr
- *
- * Nearly all the compute is bowtie2, and sharding it is exact: each pair is
- * aligned independently and carries its origin in its read name, so the shards,
- * in any order, score identically to one monolithic alignment.
- * What must never happen is sorting or filtering the BAMs -- `unimap score`
- * needs every pair, mates adjacent. See modules/local/ for the details of each
- * step and the checks that guard it.
+ *    PLAN_BATCHES                unimap plan: merge regions, deduplicate F<=L
+ *        |                       channels, pack balanced batches (no FASTQs!)
+ *        |---- sim_meta/ + batches.tsv -----------------+
+ *        |                                              |
+ *    ALIGN_BATCH x (n_batches x owning read lengths)    |
+ *        |    3-stage MAPQ>=2 pre-filter + streaming    |
+ *        |    bowtie2 + live SAM scan -> .scan.gz shard |
+ *        |                                              |
+ *    SCORE  <-------------------------------------------+
+ *             merge shards, slab-write Zstd Zarr directly to .zarr.tar
  */
 
 nextflow.enable.dsl = 2
 
-include { SAMTOOLS_FAIDX     } from './modules/local/samtools_faidx'
-include { BOWTIE2_BUILD      } from './modules/local/bowtie2_build'
-include { BUILD_LOCI         } from './modules/local/build_loci'
-include { SIMULATE_AND_BATCH } from './modules/local/simulate_and_batch'
-include { ALIGN_BATCH        } from './modules/local/align_batch'
-include { SCORE              } from './modules/local/score'
+include { SAMTOOLS_FAIDX } from './modules/local/samtools_faidx'
+include { BOWTIE2_BUILD  } from './modules/local/bowtie2_build'
+include { BUILD_LOCI     } from './modules/local/build_loci'
+include { PLAN_BATCHES   } from './modules/local/plan_batches'
+include { ALIGN_BATCH    } from './modules/local/align_batch'
+include { SCORE          } from './modules/local/score'
 
 // ---------------------------------------------------------------------------
 
@@ -47,7 +42,7 @@ def helpMessage() {
 
       nextflow run . -profile local --unimap_project ../UniMap.jl \\
           --fasta ref.fna --gff ref.gff3 --bowtie2_index ref/bowtie2/ref \\
-          --read_lengths 50,150 --fragment_lengths 100,200,300,400,500
+          --read_lengths 60,150 --fragment_lengths 50,75,100,150,200,300,400,500
       nextflow run . -profile unity  --fasta ... --gff ... --bowtie2_index ... \\
           --read_lengths ... --fragment_lengths ...
       nextflow run . -profile test,local --unimap_project ../UniMap.jl
@@ -78,11 +73,15 @@ def helpMessage() {
       --step              bp between fragment starts            [${params.step}]
       --orientation       plus, minus or both                   [${params.orientation}]
 
-    Sharding and alignment
+    Sharding, pre-filtering and alignment
       --pairs_per_batch   read pairs per alignment task; sets the batch count
                                                                 [${params.pairs_per_batch}]
       --n_batches         or a fixed number of batches per read length
                                                                 [${params.n_batches ?: 'from pairs_per_batch'}]
+      --prefilter         3-stage MAPQ>=2 pre-filter (exact ties + single-end
+                          L-mer pre-screen; requires cutoffs in 2..30)
+                                                                [${params.prefilter}]
+      --dedup_channels    align identical F <= L channels once  [${params.dedup_channels}]
       --bowtie2_args      extra bowtie2 arguments               [${params.bowtie2_args ?: 'none'}]
 
     Scoring
@@ -91,13 +90,13 @@ def helpMessage() {
       --tolerance         bp allowed from the origin            [${params.tolerance}]
 
     Output
-      --tar_zarr          publish mappability.zarr as one tar   [${params.tar_zarr}]
-      --publish_bams      also publish the shard BAMs (large)   [${params.publish_bams}]
+      --tar_zarr          stream mappability.zarr.tar directly  [${params.tar_zarr}]
+      --publish_shards    also publish the .scan.gz shards      [${params.publish_shards}]
 
     Software
       --unimap_project    UniMap.jl checkout, when running without containers
                                                                 [${params.unimap_project ?: 'container'}]
-      --julia_threads     julia threads for loci/simulate/score  [task cpus]
+      --julia_threads     julia threads for loci/plan/align/score [task cpus]
                           1 only to run the amd64 image under emulation
 
     Profiles: local, docker, apptainer, unity, aws, seqera, test
@@ -117,20 +116,20 @@ def parseInts(String name, value) {
 }
 
 /*
- * Arguments the pipeline sets itself, or that would make the BAMs unscorable.
+ * Arguments the pipeline sets itself, or that would break streaming scoring.
  * -X is derived from the fragment grid: a fragment longer than -X cannot align
  * as a proper pair, so a mismatch silently scores the longest fragments as
  * unmappable.
  */
 def checkBowtie2Args(String args) {
     def forbidden = ['--no-unal', '-p', '--threads', '-x', '-1', '-2', '-U', '-S', '-b',
-                     '-X', '--maxins', '--un', '--al', '--un-conc', '--al-conc',
+                     '--interleaved', '-X', '--maxins', '--un', '--al', '--un-conc', '--al-conc',
                      '--un-gz', '--al-gz', '--un-conc-gz', '--al-conc-gz']
     def bad = args.tokenize(' ').collect { it.tokenize('=')[0] }.findAll { it in forbidden }
     if (bad) {
         error "--bowtie2_args must not set ${bad.unique().join(', ')}: threads, index, inputs " +
               "and output are handled by the pipeline, -X is the largest fragment length, " +
-              "and every pair must reach the BAM."
+              "and every pair must reach the scorer."
     }
 }
 
@@ -179,7 +178,11 @@ def validateParams() {
     if ((Ls + Fs).any { it < 1 }) {
         error "--read_lengths and --fragment_lengths must be positive"
     }
-    parseInts('cutoffs', params.cutoffs)
+    def cuts = parseInts('cutoffs', params.cutoffs)
+    if ((params.prefilter as boolean) && (cuts.min() < 2 || cuts.max() > 30)) {
+        error "--cutoffs ${params.cutoffs} includes value(s) outside 2..30, which requires " +
+              "--prefilter false (MAPQ>=2 pre-filtering short-circuits exact MAPQ<=1 ties before bowtie2)"
+    }
     if (!(params.step.toString() ==~ /\d+/) || (params.step as int) < 1) {
         error "--step must be a positive integer"
     }
@@ -243,6 +246,7 @@ workflow {
 
     log.info "mappability ${workflow.manifest.version}: L=${params.read_lengths} " +
              "F=${params.fragment_lengths} step=${params.step} orientation=${params.orientation} " +
+             "prefilter=${params.prefilter} dedup=${params.dedup_channels} cutoffs=${params.cutoffs} " +
              "bowtie2 ${aligner_args}"
     if (!index_files) {
         log.warn "no --bowtie2_index: building one from ${fasta.name}. Fine for a test genome; " +
@@ -253,48 +257,34 @@ workflow {
     index_ch = index_files ? Channel.value(index_files) : BOWTIE2_BUILD(fasta, index_name).index
 
     BUILD_LOCI(fasta, fai_ch, gff, genes)
-    SIMULATE_AND_BATCH(fasta, fai_ch, BUILD_LOCI.out.loci)
+    PLAN_BATCHES(fasta, fai_ch, BUILD_LOCI.out.loci)
 
-    // batch_L{L}_{batch}_R{1,2}.fq.gz -> [[L, batch], [R1, R2]]
-    reads = SIMULATE_AND_BATCH.out.fastq
-        .flatten()
-        .map { f ->
-            def m = f.name =~ /^batch_L(\d+)_(\d+)_R[12]\.fq\.gz$/
-            if (!m) { error "unexpected batch file name: ${f.name}" }
-            [ [ m[0][1] as int, m[0][2] ], f ]
-        }
-        .groupTuple(size: 2)
-        .map { key, fq -> [ key, fq.sort { it.name } ] }
-
-    // The plan, once there is one: how big this grid turned out to be.
-    SIMULATE_AND_BATCH.out.manifest.subscribe { f ->
+    PLAN_BATCHES.out.manifest.subscribe { f ->
         def rows = f.splitCsv(sep: '\t', header: true)
         def per_L = rows.groupBy { it.L }.collectEntries { L, rs -> [L, rs.sum { it.n_pairs as long }] }
         def n_b = rows.collect { it.batch }.unique().size()
-        log.info "simulated ${per_L.collect { L, n -> "L=${L}: ${String.format('%,d', n)} pairs" }.join(', ')}; " +
-                 "${n_b} batch(es) per read length, ${rows.size()} ALIGN_BATCH task(s)"
+        log.info "planned ${per_L.collect { L, n -> "L=${L}: ${String.format('%,d', n)} owned pairs" }.join(', ')}; " +
+                 "${n_b} batch(es), ${rows.size()} ALIGN_BATCH task(s)"
     }
 
-    // The pairs each batch's FASTQ must hold, from the batch plan.
-    expected = SIMULATE_AND_BATCH.out.manifest
+    batches = PLAN_BATCHES.out.manifest
         .splitCsv(sep: '\t', header: true)
-        .map { row -> [ [ row.L as int, row.batch ], row.n_pairs as long ] }
+        .map { row -> [ row.L as int, row.batch, row.n_pairs as long ] }
 
-    batches = reads
-        .join(expected, failOnMismatch: true, failOnDuplicate: true)
-        .map { key, fq, n ->
-            if (!(fq[0].name.endsWith('_R1.fq.gz') && fq[1].name.endsWith('_R2.fq.gz'))) {
-                error "batch ${key}: mates out of order: ${fq*.name}"
-            }
-            [ key[0], key[1], fq[0], fq[1], n ]
-        }
-
-    ALIGN_BATCH(batches, index_ch, index_name, aligner_args)
+    ALIGN_BATCH(
+        batches,
+        PLAN_BATCHES.out.meta.first(),
+        fasta,
+        fai_ch,
+        index_ch,
+        index_name,
+        aligner_args
+    )
 
     SCORE(
-        SIMULATE_AND_BATCH.out.meta,
-        SIMULATE_AND_BATCH.out.manifest,
-        ALIGN_BATCH.out.bam.collect(),
+        PLAN_BATCHES.out.meta.first(),
+        PLAN_BATCHES.out.manifest,
+        ALIGN_BATCH.out.shard.collect(),
         ALIGN_BATCH.out.version.collect(),
         fasta,
         fai_ch,

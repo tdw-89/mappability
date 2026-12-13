@@ -8,7 +8,7 @@
 process BOWTIE2_BUILD {
     tag   { fasta.name }
 
-    container params.container_bowtie2
+    container params.container_unimap
 
     input:
     path fasta

@@ -33,15 +33,14 @@ There is no way to run a single test case; `run_tests.sh` is one script of secti
 `main.nf` does launch-time validation (`validateParams`, `checkBowtie2Args`, `bowtie2IndexFiles`) and the channel wiring; each process lives in `modules/local/*.nf` with a header comment explaining its invariants and checks — read it before editing a module.
 
 ```
-BUILD_LOCI → SIMULATE_AND_BATCH ─┬─ fastq batches → ALIGN_BATCH × (n_batches × read lengths) ─┐
-                                 └─ sim_meta/ + batches.tsv ─────────────────────────────────→ SCORE
+BUILD_LOCI → PLAN_BATCHES (sim_meta/ + batches.tsv) ─┬─→ ALIGN_BATCH × (n_batches × owning L) ─┐
+                                                     └─────────────────────────────────────────→ SCORE
 ```
 (`SAMTOOLS_FAIDX` / `BOWTIE2_BUILD` run only when no `.fai` / `--bowtie2_index` is supplied.)
 
-- **SIMULATE_AND_BATCH** runs `unimap simulate`, then `bin/plan_batches.sh` packs regions into batches (greedy longest-first by pair count, deterministic). The batch count is `ceil(max pairs per L / pairs_per_batch)` unless `--n_batches` fixes it, capped at 999 and the region count. Per-region FASTQs are concatenated into `batch_L{L}_{batch}_R{1,2}.fq.gz` inside the task and never leave it (tens of thousands of small files would dominate an S3 work dir). `batches.tsv` records the pair count every batch must hold.
-- `main.nf` parses batch filenames into `[[L, batch], [R1, R2]]` and joins against `batches.tsv` with `failOnMismatch`/`failOnDuplicate`.
-- **ALIGN_BATCH** pipes bowtie2 straight into `samtools view -b`, writing `sim_L{L}_{batch}.bam`, and checks bowtie2's input pair count against the plan.
-- **SCORE** stages the shards into `sim/aln/` unconcatenated — `unimap score` reads `sim_L{L}_*.bam` as shards and scans them in parallel (needs UniMap with shard support; see `UNIMAP_REF`). It checks every planned shard arrived and all came from one bowtie2 build, writes `align.toml`, runs `unimap score`, then `bin/check_score.jl` verifies every simulated pair was scored exactly once, and finally tars the Zarr store.
+- **PLAN_BATCHES** runs `unimap plan`: merges nearby loci into simulation regions, enumerates N-skips via `O(1)` prefix sums, deduplicates `F <= L` channels across read lengths, and packs balanced batches (`batch_plan.tsv`, `batches.tsv`) without writing FASTQ files (~5 MB total output).
+- **ALIGN_BATCH** runs `unimap align-batch` inside the unified `UniMap + bowtie2` container: simulates the batch's regions in memory, applies 3-stage `MAPQ >= 2` pre-filtering (`--prefilter true` default: Stage A rolling `ntHash` exact genome-wide concordant tie filter, Stage B single-end `L`-mer `bowtie2` pre-screen, Stage C paired-end `bowtie2 -f --interleaved - --no-mixed --no-discordant`), scans SAM output live, asserts exact pair counts against `batches.tsv`, and writes a compact `.scan.gz` shard.
+- **SCORE** stages `.scan.gz` shards into `sim/aln/`, verifies every planned shard arrived from one `bowtie2` build, writes `align.toml`, runs `unimap score` (with `--tar-zarr` streaming compressed Zstd chunks straight into `mappability.zarr.tar` via `TarZarrStore` without creating ~450k unpacked chunk files on disk), and verifies every simulated pair was scored once with `bin/check_score.jl`.
 - `bin/` is on the task PATH (Nextflow convention): `run_unimap` wraps `julia --project=$UNIMAP_PROJECT -m UniMap`, with threads from `UNIMAP_THREADS`.
 
 ### Invariants that must not be broken

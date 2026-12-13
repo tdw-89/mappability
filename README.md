@@ -9,27 +9,29 @@ and fragment lengths of the libraries the mappability is for.
 ```
 GFF + FASTA
      │
- BUILD_LOCI           gene IDs (GFF3 ID=) -> loci.tsv           unimap loci
+ BUILD_LOCI         gene IDs (GFF3 ID=) -> loci.tsv                unimap loci
      │
- SIMULATE_AND_BATCH   tile loci -> per-region FASTQs, packed    unimap simulate
-     │                into n_batches balanced batches per L
-     ├── simulation metadata ─────────────────┐
-     │                                        │
- ALIGN_BATCH × (n_batches × read lengths)     │                 bowtie2 | samtools view
-     │   unsorted, unfiltered shard BAMs      │
-     │                                        │
- SCORE ◄──────────────────────────────────────┘                 unimap score
-         shards, scanned in parallel -> mappability.zarr(.tar) + Parquet summaries
+ PLAN_BATCHES       merge regions, deduplicate F<=L channels,      unimap plan
+     │              pack balanced batches (zero FASTQs written!)
+     ├── sim_meta/ + batches.tsv ───────────────────┐
+     │                                              │
+ ALIGN_BATCH × (n_batches × owning read lengths)    │              unimap align-batch
+     │   3-stage MAPQ>=2 pre-filter + streaming     │              (Julia <-> bowtie2)
+     │   bowtie2 + live SAM scan -> .scan.gz shard  │
+     │                                              │
+ SCORE ◄────────────────────────────────────────────┘              unimap score --tar-zarr
+         chunk-aligned Zstd slabs -> mappability.zarr(.tar) + Parquet summaries
 ```
 
-Sharding is exact: bowtie2 aligns each pair independently (its tie-breaking PRNG is
-seeded from the read's own name, sequence and quality), and every read name carries the
-region it was simulated from, so the shards, in any order, score identically to one
-monolithic run. `unimap score` reads the shards directly (`sim_L{L}_{batch}.bam`) and scans
-them in parallel, so they are never concatenated. `test/run_tests.sh --e2e` checks this: every Zarr array and Parquet
-table from the pipeline is compared with UniMap's own `simulate → align-script → score` path.
-What must never happen is sorting or filtering the BAMs: `unimap score` streams them pair by
-pair and needs every pair present with its mates adjacent.
+Sharding and pre-filtering are exact at `MAPQ >= 2`:
+- **Zero intermediate FASTQs or BAMs**: `PLAN_BATCHES` emits only ~5 MB of metadata (`regions.tsv`, `tiling.tsv`, `batch_plan.tsv`, `batches.tsv`) in seconds so alignment tasks start immediately. Each `ALIGN_BATCH` streams reads directly from the FASTA in memory and writes a compact `.scan.gz` shard (~2–3 GB total genome-wide instead of ~65 GB FASTQ + ~110 GB BAM).
+- **3-stage `MAPQ >= 2` pre-filter (`--prefilter true`, default)**:
+  1. *Stage A*: pure-Julia rolling `ntHash` scan across the reference FASTA short-circuits exact genome-wide multi-copy concordant ties (`AS = 0, XS = 0 -> MAPQ <= 1`) before `bowtie2`.
+  2. *Stage B*: single-end `bowtie2` pre-screens deduplicated `L`-mers once across all `F >= L`; pairs where both mates align uniquely with `AS:i:0` and no `XS:i` tag are immediately scored `MAPQ = 42`.
+  3. *Stage C*: streams only the remaining ambiguous / diverged-paralog pairs as interleaved FASTA (`bowtie2 -f --interleaved - --no-mixed --no-discordant`) and parses SAM output live.
+  Pass `--prefilter false --cutoffs 0,2,10` to align every pair and retain random `MAPQ 0-1` tie placements.
+- **Direct `.zarr.tar` slab scoring**: `SCORE` broadcasts deduplicated `F <= L` channels, assembles chunk-aligned `16,384`-position slabs, compresses chunks lock-free across threads with Zstd (`UInt16` counts), and streams them directly into `mappability.zarr.tar` without creating ~450k unpacked chunk files on disk.
+- `test/run_tests.sh --e2e` verifies bit-identical Zarr arrays and Parquet tables against monolithic `UniMap.jl` in both `--prefilter true` (`MAPQ >= 2`) and `--prefilter false` (all cutoffs `>= 0`) modes.
 
 ## Quick start
 
@@ -74,13 +76,15 @@ with a newer default JDK, `export JAVA_HOME=$(/usr/libexec/java_home -v 24)`.
 | `--upstream` / `--downstream` | `1500` / `1500` | strand-aware flanks |
 | `--step` | `10` | bp between fragment starts |
 | `--orientation` | `plus` | `plus`, `minus` or `both` |
-| `--pairs_per_batch` | `35000000` | read pairs per alignment task (~1 h of bowtie2 on 16 cores); sets the number of batches |
+| `--pairs_per_batch` | `35000000` | read pairs per alignment task; sets the number of batches |
 | `--n_batches` | — | or a fixed number of batches per read length (≤ 999, capped at the region count) |
+| `--prefilter` | `true` | 3-stage `MAPQ >= 2` pre-filter (exact ties + single-end `L`-mer pre-screen; valid for cutoffs `2..30`) |
+| `--dedup_channels` | `true` | align identical `F <= L` channels once at their smallest read length `>= F` |
 | `--bowtie2_args` | — | extra bowtie2 arguments; `--no-unal`, `-X`, threads, I/O are refused |
-| `--cutoffs` | `0,2,5,10,20,30` | fragment MAPQ cutoffs |
-| `--frag_mapq` / `--tolerance` | `min` / `0` | passed to `unimap score` |
-| `--tar_zarr` | `true` | publish `mappability.zarr` as one tar (no recompression) |
-| `--publish_bams` | `false` | also publish the shard BAMs (~110 GB at genome scale) |
+| `--cutoffs` | `2,10` | fragment MAPQ cutoffs (Bowtie2's distinct `MAPQ >= 2` plateaus) |
+| `--frag_mapq` / `--tolerance` | `min` / `0` | passed to `unimap align-batch` and `unimap score` |
+| `--tar_zarr` | `true` | stream `mappability.zarr.tar` directly in memory without unpacked chunk files |
+| `--publish_shards` | `false` | also publish the compact `.scan.gz` shards (~2–3 GB at genome scale) |
 | `--outdir` | `results` | local path or `s3://` URI |
 | `--unimap_project` | `$UNIMAP_PROJECT` | UniMap.jl checkout; only without containers |
 | `--julia_threads` | task cpus | set `1` only to run the amd64 image under emulation (Apple Silicon), where multithreaded Julia segfaults |
@@ -178,14 +182,13 @@ holds ~65 GB of batched FASTQ and ~110 GB of shard BAMs.
 
 | Image | Used by | |
 |---|---|---|
-| `ghcr.io/tdw-89/unimap:0.2.0` | loci, simulate, score, faidx | `containers/unimap.Dockerfile`: Julia 1.13.2 + UniMap.jl (pinned commit) precompiled, samtools |
-| nf-core's `mulled-v2-ac74a7…:f70b31…-0` | bowtie2 build/align | bowtie2 2.5.2, samtools 1.18 |
+| `ghcr.io/tdw-89/unimap:0.3.0` | every process | `containers/unimap.Dockerfile`: Julia 1.13.2 + UniMap.jl precompiled, bowtie2, samtools |
 
-Build and push the UniMap image (always `linux/amd64` — Unity and Batch are x86_64):
+Build and push the unified image (always `linux/amd64` — Unity and Batch are x86_64):
 
 ```sh
 docker buildx build --platform linux/amd64 -f containers/unimap.Dockerfile \
-    -t ghcr.io/tdw-89/unimap:0.2.0 --push .
+    -t ghcr.io/tdw-89/unimap:0.3.0 --push .
 containers/check_containers.sh          # or: sbatch containers/check_containers.sh
 ```
 
