@@ -84,6 +84,7 @@ with a newer default JDK, `export JAVA_HOME=$(/usr/libexec/java_home -v 24)`.
 | `--cutoffs` | `2,10` | fragment MAPQ cutoffs (Bowtie2's distinct `MAPQ >= 2` plateaus) |
 | `--frag_mapq` / `--tolerance` | `min` / `0` | passed to `unimap align-batch` and `unimap score` |
 | `--tar_zarr` | `true` | stream `mappability.zarr.tar` directly in memory without unpacked chunk files |
+| `--publish_index` | `true` | when `--bowtie2_index` is omitted, publish the built index to `<outdir>/bowtie2_index/` |
 | `--publish_shards` | `false` | also publish the compact `.scan.gz` shards (~2–3 GB at genome scale) |
 | `--outdir` | `results` | local path or `s3://` URI |
 | `--unimap_project` | `$UNIMAP_PROJECT` | UniMap.jl checkout; only without containers |

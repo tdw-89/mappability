@@ -253,8 +253,12 @@ out=$(cd "${WORK}" && nextflow run "${ROOT}" -profile test -c "${WORK}/awsbatch.
 if [[ "${out}" != *"--unimap_project"* ]]; then ok "awsbatch with no container engine is accepted"; else bad "awsbatch with no container engine is accepted"; printf '%s\n' "${out}" | tail -5; fi
 
 out=$(nextflow config "${ROOT}" -profile seqera -flat 2>&1)
-assert_contains "seqera: SCORE uses local scratch" \
-    "process.'withName:SCORE'.scratch = true" "${out}"
+assert_contains "seqera: BOWTIE2_BUILD and SCORE use local scratch" \
+    "process.'withName:BOWTIE2_BUILD|SCORE'.scratch = true" "${out}"
+assert_contains "seqera: SCORE keeps its resources alongside scratch" \
+    "process.'withName:SCORE'.cpus = 8" "${out}"
+assert_contains "seqera: BOWTIE2_BUILD keeps its resources alongside scratch" \
+    "process.'withName:BOWTIE2_BUILD'.cpus = 16" "${out}"
 assert_contains "seqera: PLAN_BATCHES keeps its resources" \
     "process.'withName:PLAN_BATCHES'.cpus = 4" "${out}"
 out=$(nf_launch -stub-run --outdir "${WORK}/stub")

@@ -10,6 +10,9 @@ process BOWTIE2_BUILD {
 
     container params.container_unimap
 
+    publishDir "${params.outdir}/bowtie2_index", mode: params.publish_mode,
+               enabled: (params.publish_index as boolean)
+
     input:
     path fasta
     val  index_name

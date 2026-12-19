@@ -91,6 +91,7 @@ def helpMessage() {
 
     Output
       --tar_zarr          stream mappability.zarr.tar directly  [${params.tar_zarr}]
+      --publish_index     publish built bowtie2 index to outdir [${params.publish_index}]
       --publish_shards    also publish the .scan.gz shards      [${params.publish_shards}]
 
     Software
